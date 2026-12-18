@@ -1,3 +1,4 @@
+
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,7 +21,7 @@ spec:
     spec:
       containers:
         - name: backend
-          image: BACKEND_IMAGE
+          image: 479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-backend:latest
           imagePullPolicy: Always
           ports:
             - name: http
@@ -29,13 +30,13 @@ spec:
             - name: PORT
               value: "5000"
             - name: DB_HOST
-              value: postgres
+              value: postgres.employee-management.svc.cluster.local
             - name: DB_PORT
               value: "5432"
             - name: DB_NAME
-              value: employee_db
+              value: "employee_db"
             - name: DB_USER
-              value: postgres
+              value: "postgres"
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
