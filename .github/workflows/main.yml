@@ -1,5 +1,5 @@
 
-name: Full Stack Application CI-CD
+name: Employee Management CI-CD
 
 on:
   push:
@@ -14,50 +14,15 @@ permissions:
 env:
   AWS_REGION: ap-south-1
   EKS_CLUSTER_NAME: task-eks
-  ECR_BACKEND: task-backend
-  ECR_FRONTEND: task-frontend
   K8S_NAMESPACE: employee-management
 
 jobs:
-  terraform:
-    name: Provision AWS Infrastructure
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v4
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-
-      - name: Terraform Init
-        run: terraform -chdir=terraform init
-
-      - name: Terraform Format Check
-        run: terraform -chdir=terraform fmt -check -recursive
-
-      - name: Terraform Validate
-        run: terraform -chdir=terraform validate
-
-      - name: Terraform Plan
-        run: terraform -chdir=terraform plan -out=tfplan
-
-      - name: Terraform Apply
-        run: terraform -chdir=terraform apply -auto-approve tfplan
-
   build-and-deploy:
-    name: Build and Deploy Application
+    name: Build and Deploy
     runs-on: ubuntu-latest
-    needs: terraform
 
     steps:
-      - name: Checkout Source Code
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -73,12 +38,7 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Set Image Variables
-        run: |
-          echo "IMAGE_TAG=${GITHUB_SHA}" >> $GITHUB_ENV
-          echo "ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}" >> $GITHUB_ENV
-
-      - name: Build and Push Backend Image
+      - name: Build and Push Backend
         uses: docker/build-push-action@v6
         with:
           context: ./backend
@@ -87,7 +47,7 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-backend:latest
 
-      - name: Build and Push Frontend Image
+      - name: Build and Push Frontend
         uses: docker/build-push-action@v6
         with:
           context: ./frontend
@@ -96,48 +56,34 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:latest
 
-      - name: Configure EKS Access
+      - name: Update EKS Kubeconfig
         run: |
           aws eks update-kubeconfig \
             --region "$AWS_REGION" \
             --name "$EKS_CLUSTER_NAME"
 
-      - name: Create Kubernetes Namespace
+      - name: Deploy Kubernetes Resources
         run: |
           kubectl apply -f k8t/namespace.yaml
-
-      - name: Deploy PostgreSQL
-        run: |
-          kubectl apply -f k8t/postgres.yaml \
-            -n "$K8S_NAMESPACE"
-
-      - name: Deploy Backend and Frontend
-        run: |
-          kubectl apply -f k8t/backend.yaml \
-            -n "$K8S_NAMESPACE"
-
-          kubectl apply -f k8t/frontend.yaml \
-            -n "$K8S_NAMESPACE"
-
-          kubectl apply -f k8t/services.yaml \
-            -n "$K8S_NAMESPACE"
-
-          kubectl apply -f k8t/ingress.yaml \
-            -n "$K8S_NAMESPACE"
+          kubectl apply -f k8t/postgres.yaml
+          kubectl apply -f k8t/backend.yaml
+          kubectl apply -f k8t/frontend.yaml
+          kubectl apply -f k8t/services.yaml
+          kubectl apply -f k8t/ingress.yaml
 
       - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
-            backend="$ECR_REGISTRY/task-backend:$IMAGE_TAG" \
+            backend=${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }} \
             -n "$K8S_NAMESPACE"
 
       - name: Update Frontend Image
         run: |
           kubectl set image deployment/frontend \
-            frontend="$ECR_REGISTRY/task-frontend:$IMAGE_TAG" \
+            frontend=${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }} \
             -n "$K8S_NAMESPACE"
 
-      - name: Verify Rolling Updates
+      - name: Verify Deployment
         run: |
           kubectl rollout status deployment/backend \
             -n "$K8S_NAMESPACE" --timeout=300s
@@ -145,8 +91,6 @@ jobs:
           kubectl rollout status deployment/frontend \
             -n "$K8S_NAMESPACE" --timeout=300s
 
-      - name: Check Application Health
-        run: |
           kubectl get pods -n "$K8S_NAMESPACE"
           kubectl get services -n "$K8S_NAMESPACE"
           kubectl get ingress -n "$K8S_NAMESPACE"
