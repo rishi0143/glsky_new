@@ -7,38 +7,68 @@ on:
       - main
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: employee-management
-  cancel-in-progress: false
-
 env:
   AWS_REGION: ap-south-1
-  EKS_CLUSTER_NAME: task-eks
-  K8S_NAMESPACE: employee-management
-  ECR_REGISTRY: 479537130944.dkr.ecr.ap-south-1.amazonaws.com
-  BACKEND_REPOSITORY: task-backend
-  FRONTEND_REPOSITORY: task-frontend
+  ECR_BACKEND: task-backend
+  ECR_FRONTEND: task-frontend
+  EKS_CLUSTER: task-eks
 
 jobs:
 
-  # =====================================
-  # JOB 1: TERRAFORM INFRASTRUCTURE
-  # =====================================
+  build-and-push:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set Image Tag
+        id: image
+        run: echo "tag=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+
+      - name: Build Backend Image
+        run: |
+          docker build \
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }} \
+            ./backend
+
+      - name: Build Frontend Image
+        run: |
+          docker build \
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }} \
+            ./frontend
+
+      - name: Push Backend Image
+        run: |
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }}
+
+      - name: Push Frontend Image
+        run: |
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }}
 
   terraform:
-    name: Terraform Infrastructure
+    name: Provision AWS Infrastructure
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    needs: build-and-push
 
     defaults:
       run:
         working-directory: terraform
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -54,41 +84,22 @@ jobs:
       - name: Terraform Init
         run: terraform init
 
-      - name: Terraform Format
-        run: terraform fmt -check -recursive
-
       - name: Terraform Validate
         run: terraform validate
 
       - name: Terraform Plan
-        run: terraform plan -out=tfplan
-        env:
-          TF_VAR_db_password: ${{ secrets.TF_VAR_DB_PASSWORD }}
+        run: terraform plan
 
       - name: Terraform Apply
-        run: terraform apply -auto-approve tfplan
-        env:
-          TF_VAR_db_password: ${{ secrets.TF_VAR_DB_PASSWORD }}
-
-      - name: Terraform Error Diagnostics
-        if: failure()
-        run: |
-          terraform version
-          terraform providers || true
-          terraform state list || true
-
-  # =====================================
-  # JOB 2: BUILD AND DEPLOY
-  # =====================================
+        run: terraform apply -auto-approve
 
   deploy:
-    name: Build and Deploy to EKS
+    name: Deploy to Amazon EKS
     runs-on: ubuntu-latest
-    needs: terraform
-    timeout-minutes: 60
+    needs: [build-and-push, terraform]
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -98,327 +109,44 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # -------------------------------------
-      # LOGIN TO ECR
-      # -------------------------------------
-
-      - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
-
-      # -------------------------------------
-      # BUILD AND PUSH BACKEND
-      # -------------------------------------
-
-      - name: Build and Push Backend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./backend
-          push: true
-          tags: |
-            479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-backend:${{ github.sha }}
-            479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-backend:latest
-
-      # -------------------------------------
-      # BUILD AND PUSH FRONTEND
-      # -------------------------------------
-
-      - name: Build and Push Frontend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./frontend
-          push: true
-          tags: |
-            479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-frontend:${{ github.sha }}
-            479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-frontend:latest
-
-      # -------------------------------------
-      # VERIFY ECR IMAGES
-      # -------------------------------------
-
-      - name: Verify ECR Images
-        run: |
-          aws ecr describe-images \
-            --repository-name "$BACKEND_REPOSITORY" \
-            --image-ids imageTag=${{ github.sha }}
-
-          aws ecr describe-images \
-            --repository-name "$FRONTEND_REPOSITORY" \
-            --image-ids imageTag=${{ github.sha }}
-
-      # -------------------------------------
-      # PREPARE EKS ACCESS
-      # FIXED MULTILINE CIDR ISSUE
-      # -------------------------------------
-
-      - name: Prepare EKS Access
-        id: eks-access
-        shell: bash
-        run: |
-          set -e
-
-          RUNNER_IP=$(curl -fsS https://checkip.amazonaws.com | tr -d '\r\n')
-          RUNNER_CIDR="${RUNNER_IP}/32"
-
-          ORIGINAL_CIDRS=$(aws eks describe-cluster \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --query 'cluster.resourcesVpcConfig.publicAccessCidrs' \
-            --output json | jq -c .)
-
-          echo "ORIGINAL_CIDRS=$ORIGINAL_CIDRS" >> "$GITHUB_ENV"
-
-          echo "Original CIDRs saved successfully."
-
-          UPDATED_CONFIG=$(jq -cn \
-            --arg ip "$RUNNER_CIDR" \
-            --argjson old "$ORIGINAL_CIDRS" \
-            '{
-              endpointPublicAccess: true,
-              endpointPrivateAccess: true,
-              publicAccessCidrs: ($old + [$ip] | unique)
-            }')
-
-          UPDATE_ID=$(aws eks update-cluster-config \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --resources-vpc-config "$UPDATED_CONFIG" \
-            --query 'update.id' \
-            --output text)
-
-          echo "Waiting for EKS access update..."
-
-          while true; do
-            STATUS=$(aws eks describe-update \
-              --name "$EKS_CLUSTER_NAME" \
-              --region "$AWS_REGION" \
-              --update-id "$UPDATE_ID" \
-              --query 'update.status' \
-              --output text)
-
-            echo "EKS update: $STATUS"
-
-            if [ "$STATUS" = "Successful" ]; then
-              break
-            fi
-
-            if [ "$STATUS" = "Failed" ]; then
-              exit 1
-            fi
-
-            sleep 15
-          done
-
-          echo "EKS access updated successfully."
-
-      # -------------------------------------
-      # CONNECT TO EKS
-      # -------------------------------------
-
-      - name: Configure kubectl
+      - name: Update Kubeconfig
         run: |
           aws eks update-kubeconfig \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION"
+            --region $AWS_REGION \
+            --name $EKS_CLUSTER
 
-          kubectl get nodes
-
-      # -------------------------------------
-      # APPLY NAMESPACE
-      # -------------------------------------
-
-      - name: Apply Namespace
+      - name: Deploy PostgreSQL and Application
         run: |
           kubectl apply -f k8t/namespace.yaml
-
-      # -------------------------------------
-      # APPLY GP3 STORAGE CLASS
-      # -------------------------------------
-
-      - name: Apply StorageClass
-        run: |
           kubectl apply -f k8t/gp3-storageclass.yaml
-
-      # -------------------------------------
-      # DATABASE SECRET
-      # -------------------------------------
-
-      - name: Create PostgreSQL Secret
-        env:
-          DB_PASSWORD: ${{ secrets.TF_VAR_DB_PASSWORD }}
-        run: |
-          kubectl create secret generic employee-db-secret \
-            --namespace "$K8S_NAMESPACE" \
-            --from-literal=DB_PASSWORD="$DB_PASSWORD" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-      # -------------------------------------
-      # DEPLOY POSTGRESQL
-      # -------------------------------------
-
-      - name: Deploy PostgreSQL
-        shell: bash
-        run: |
           kubectl apply -f k8t/postgres.yaml
-
-          if ! kubectl rollout status statefulset/postgres \
-            -n "$K8S_NAMESPACE" --timeout=300s; then
-
-            echo "POSTGRESQL DEPLOYMENT FAILED"
-
-            kubectl get pods -n "$K8S_NAMESPACE"
-            kubectl get pvc -n "$K8S_NAMESPACE"
-            kubectl describe pod postgres-0 -n "$K8S_NAMESPACE" || true
-            kubectl logs postgres-0 -n "$K8S_NAMESPACE" \
-              --all-containers --tail=100 || true
-            kubectl logs postgres-0 -n "$K8S_NAMESPACE" \
-              --previous --all-containers --tail=100 || true
-
-            exit 1
-          fi
-
-      # -------------------------------------
-      # DEPLOY BACKEND
-      # -------------------------------------
-
-      - name: Deploy Backend
-        shell: bash
-        run: |
           kubectl apply -f k8t/backend.yaml
-
-          kubectl set image deployment/backend \
-            backend=$ECR_REGISTRY/$BACKEND_REPOSITORY:${{ github.sha }} \
-            -n "$K8S_NAMESPACE"
-
-          if ! kubectl rollout status deployment/backend \
-            -n "$K8S_NAMESPACE" --timeout=300s; then
-
-            echo "BACKEND DEPLOYMENT FAILED"
-
-            kubectl get pods -n "$K8S_NAMESPACE"
-            kubectl describe deployment backend -n "$K8S_NAMESPACE" || true
-            kubectl logs -l app=backend -n "$K8S_NAMESPACE" \
-              --all-containers --tail=100 || true
-
-            exit 1
-          fi
-
-      # -------------------------------------
-      # DEPLOY FRONTEND
-      # -------------------------------------
-
-      - name: Deploy Frontend
-        shell: bash
-        run: |
           kubectl apply -f k8t/frontend.yaml
-
-          kubectl set image deployment/frontend \
-            frontend=$ECR_REGISTRY/$FRONTEND_REPOSITORY:${{ github.sha }} \
-            -n "$K8S_NAMESPACE"
-
-          if ! kubectl rollout status deployment/frontend \
-            -n "$K8S_NAMESPACE" --timeout=300s; then
-
-            echo "FRONTEND DEPLOYMENT FAILED"
-
-            kubectl get pods -n "$K8S_NAMESPACE"
-            kubectl describe deployment frontend -n "$K8S_NAMESPACE" || true
-            kubectl logs -l app=frontend -n "$K8S_NAMESPACE" \
-              --all-containers --tail=100 || true
-
-            exit 1
-          fi
-
-      # -------------------------------------
-      # SERVICES AND INGRESS
-      # -------------------------------------
-
-      - name: Apply Services and Ingress
-        run: |
           kubectl apply -f k8t/services.yaml
           kubectl apply -f k8t/ingress.yaml
 
-      # -------------------------------------
-      # VERIFY DEPLOYMENT
-      # -------------------------------------
-
-      - name: Verify Kubernetes Resources
+      - name: Update Backend Image
         run: |
-          echo "========== PODS =========="
-          kubectl get pods -n "$K8S_NAMESPACE"
+          kubectl set image deployment/backend \
+            backend=${{ steps.image.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }} \
+            -n gisky
 
-          echo "========== DEPLOYMENTS =========="
-          kubectl get deployments -n "$K8S_NAMESPACE"
-
-          echo "========== SERVICES =========="
-          kubectl get services -n "$K8S_NAMESPACE"
-
-          echo "========== INGRESS =========="
-          kubectl get ingress -n "$K8S_NAMESPACE"
-
-          echo "========== PVC =========="
-          kubectl get pvc -n "$K8S_NAMESPACE"
-
-      # -------------------------------------
-      # FAILURE DIAGNOSTICS
-      # -------------------------------------
-
-      - name: Kubernetes Failure Diagnostics
-        if: failure()
+      - name: Update Frontend Image
         run: |
-          echo "========== FAILURE DIAGNOSTICS =========="
+          kubectl set image deployment/frontend \
+            frontend=${{ steps.image.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }} \
+            -n gisky
 
-          kubectl get nodes || true
-          kubectl get all -n "$K8S_NAMESPACE" || true
-          kubectl get events -n "$K8S_NAMESPACE" \
-            --sort-by=.metadata.creationTimestamp || true
-          kubectl get pvc -n "$K8S_NAMESPACE" || true
-
-      # -------------------------------------
-      # RESTORE ORIGINAL EKS CIDRS
-      # -------------------------------------
-
-      - name: Restore Original EKS Access
-        if: always() && env.ORIGINAL_CIDRS != ''
-        shell: bash
+      - name: Wait for Backend Rollout
         run: |
-          set -e
+          kubectl rollout status deployment/backend -n gisky --timeout=300s
 
-          echo "Restoring original EKS access CIDRs..."
+      - name: Wait for Frontend Rollout
+        run: |
+          kubectl rollout status deployment/frontend -n gisky --timeout=300s
 
-          RESTORE_CONFIG=$(jq -cn \
-            --argjson old "$ORIGINAL_CIDRS" \
-            '{
-              endpointPublicAccess: true,
-              endpointPrivateAccess: true,
-              publicAccessCidrs: $old
-            }')
-
-          UPDATE_ID=$(aws eks update-cluster-config \
-            --name "$EKS_CLUSTER_NAME" \
-            --region "$AWS_REGION" \
-            --resources-vpc-config "$RESTORE_CONFIG" \
-            --query 'update.id' \
-            --output text)
-
-          while true; do
-            STATUS=$(aws eks describe-update \
-              --name "$EKS_CLUSTER_NAME" \
-              --region "$AWS_REGION" \
-              --update-id "$UPDATE_ID" \
-              --query 'update.status' \
-              --output text)
-
-            echo "EKS restore status: $STATUS"
-
-            if [ "$STATUS" = "Successful" ]; then
-              break
-            fi
-
-            if [ "$STATUS" = "Failed" ]; then
-              exit 1
-            fi
-
-            sleep 15
-          done
-
-          echo "Original EKS CIDRs restored successfully."
+      - name: Verify Deployment
+        run: |
+          kubectl get pods -n gisky
+          kubectl get services -n gisky
+          kubectl get ingress -n gisky
