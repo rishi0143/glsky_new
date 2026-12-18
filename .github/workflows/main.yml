@@ -8,7 +8,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 env:
@@ -18,26 +17,30 @@ env:
 
 jobs:
   build-and-deploy:
-    name: Build and Deploy
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      # AWS Access Key Authentication
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # ECR Login
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # Docker Buildx
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Backend Image
       - name: Build and Push Backend
         uses: docker/build-push-action@v6
         with:
@@ -47,6 +50,7 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-backend:latest
 
+      # Frontend Image
       - name: Build and Push Frontend
         uses: docker/build-push-action@v6
         with:
@@ -56,42 +60,40 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:latest
 
+      # EKS Connection
       - name: Update EKS Kubeconfig
         run: |
           aws eks update-kubeconfig \
             --region "$AWS_REGION" \
             --name "$EKS_CLUSTER_NAME"
 
+      # Kubernetes Deployment
       - name: Deploy Kubernetes Resources
         run: |
           kubectl apply -f k8t/namespace.yaml
-          kubectl apply -f k8t/postgres.yaml
           kubectl apply -f k8t/backend.yaml
           kubectl apply -f k8t/frontend.yaml
           kubectl apply -f k8t/services.yaml
           kubectl apply -f k8t/ingress.yaml
 
+      # Backend Update
       - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
             backend=${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }} \
             -n "$K8S_NAMESPACE"
 
+      # Frontend Update
       - name: Update Frontend Image
         run: |
           kubectl set image deployment/frontend \
             frontend=${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }} \
             -n "$K8S_NAMESPACE"
 
+      # Health Check
       - name: Verify Deployment
         run: |
-          kubectl rollout status deployment/backend \
-            -n "$K8S_NAMESPACE" --timeout=300s
-
-          kubectl rollout status deployment/frontend \
-            -n "$K8S_NAMESPACE" --timeout=300s
-
+          kubectl rollout status deployment/backend -n "$K8S_NAMESPACE" --timeout=300s
+          kubectl rollout status deployment/frontend -n "$K8S_NAMESPACE" --timeout=300s
           kubectl get pods -n "$K8S_NAMESPACE"
           kubectl get services -n "$K8S_NAMESPACE"
-          kubectl get ingress -n "$K8S_NAMESPACE"
-          kubectl get pvc -n "$K8S_NAMESPACE"
