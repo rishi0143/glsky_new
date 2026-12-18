@@ -30,6 +30,21 @@ data:
     );
 
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: employee-management
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -52,16 +67,23 @@ spec:
           ports:
             - name: postgres
               containerPort: 5432
+
           env:
             - name: POSTGRES_DB
               value: employee_db
+
             - name: POSTGRES_USER
               value: postgres
+
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: employee-db-secret
                   key: DB_PASSWORD
+
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+
           readinessProbe:
             exec:
               command:
@@ -70,6 +92,7 @@ spec:
                 - pg_isready -U postgres -d employee_db
             initialDelaySeconds: 10
             periodSeconds: 5
+
           livenessProbe:
             exec:
               command:
@@ -78,6 +101,7 @@ spec:
                 - pg_isready -U postgres -d employee_db
             initialDelaySeconds: 30
             periodSeconds: 10
+
           resources:
             requests:
               cpu: 250m
@@ -85,15 +109,19 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+
           volumeMounts:
             - name: postgres-storage
               mountPath: /var/lib/postgresql/data
+
             - name: postgres-init
               mountPath: /docker-entrypoint-initdb.d
+
       volumes:
         - name: postgres-storage
           persistentVolumeClaim:
             claimName: postgres-pvc
+
         - name: postgres-init
           configMap:
             name: postgres-init
