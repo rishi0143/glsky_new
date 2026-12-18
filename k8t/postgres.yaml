@@ -1,8 +1,9 @@
+
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: postgres-pvc
-  namespace: gisky
+  namespace: employee-management
 spec:
   accessModes:
     - ReadWriteOnce
@@ -10,12 +11,13 @@ spec:
   resources:
     requests:
       storage: 5Gi
+
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: postgres-init
-  namespace: gisky
+  namespace: employee-management
 data:
   init.sql: |
     CREATE TABLE IF NOT EXISTS employees (
@@ -26,12 +28,13 @@ data:
       salary NUMERIC(12,2) NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     );
+
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: postgres
-  namespace: gisky
+  namespace: employee-management
 spec:
   serviceName: postgres
   replicas: 1
@@ -57,7 +60,7 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: gisky-db-secret
+                  name: employee-db-secret
                   key: DB_PASSWORD
           readinessProbe:
             exec:
