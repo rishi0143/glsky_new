@@ -24,9 +24,9 @@ env:
 
 jobs:
 
-  # =======================================
-  # JOB 1: TERRAFORM
-  # =======================================
+  # =====================================
+  # JOB 1: TERRAFORM INFRASTRUCTURE
+  # =====================================
 
   terraform:
     name: Terraform Infrastructure
@@ -54,7 +54,7 @@ jobs:
       - name: Terraform Init
         run: terraform init
 
-      - name: Terraform Format Check
+      - name: Terraform Format
         run: terraform fmt -check -recursive
 
       - name: Terraform Validate
@@ -70,17 +70,16 @@ jobs:
         env:
           TF_VAR_db_password: ${{ secrets.TF_VAR_DB_PASSWORD }}
 
-      - name: Terraform Failure Diagnostics
+      - name: Terraform Error Diagnostics
         if: failure()
         run: |
-          echo "Terraform failed. Checking configuration..."
           terraform version
           terraform providers || true
           terraform state list || true
 
-  # =======================================
+  # =====================================
   # JOB 2: BUILD AND DEPLOY
-  # =======================================
+  # =====================================
 
   deploy:
     name: Build and Deploy to EKS
@@ -99,16 +98,16 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # -----------------------------------
-      # ECR LOGIN
-      # -----------------------------------
+      # -------------------------------------
+      # LOGIN TO ECR
+      # -------------------------------------
 
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # -----------------------------------
-      # BUILD BACKEND
-      # -----------------------------------
+      # -------------------------------------
+      # BUILD AND PUSH BACKEND
+      # -------------------------------------
 
       - name: Build and Push Backend
         uses: docker/build-push-action@v6
@@ -119,9 +118,9 @@ jobs:
             479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-backend:${{ github.sha }}
             479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-backend:latest
 
-      # -----------------------------------
-      # BUILD FRONTEND
-      # -----------------------------------
+      # -------------------------------------
+      # BUILD AND PUSH FRONTEND
+      # -------------------------------------
 
       - name: Build and Push Frontend
         uses: docker/build-push-action@v6
@@ -132,9 +131,9 @@ jobs:
             479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-frontend:${{ github.sha }}
             479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-frontend:latest
 
-      # -----------------------------------
+      # -------------------------------------
       # VERIFY ECR IMAGES
-      # -----------------------------------
+      # -------------------------------------
 
       - name: Verify ECR Images
         run: |
@@ -146,9 +145,10 @@ jobs:
             --repository-name "$FRONTEND_REPOSITORY" \
             --image-ids imageTag=${{ github.sha }}
 
-      # -----------------------------------
+      # -------------------------------------
       # PREPARE EKS ACCESS
-      # -----------------------------------
+      # FIXED MULTILINE CIDR ISSUE
+      # -------------------------------------
 
       - name: Prepare EKS Access
         id: eks-access
@@ -163,14 +163,20 @@ jobs:
             --name "$EKS_CLUSTER_NAME" \
             --region "$AWS_REGION" \
             --query 'cluster.resourcesVpcConfig.publicAccessCidrs' \
-            --output json)
+            --output json | jq -c .)
 
           echo "ORIGINAL_CIDRS=$ORIGINAL_CIDRS" >> "$GITHUB_ENV"
+
+          echo "Original CIDRs saved successfully."
 
           UPDATED_CONFIG=$(jq -cn \
             --arg ip "$RUNNER_CIDR" \
             --argjson old "$ORIGINAL_CIDRS" \
-            '{endpointPublicAccess:true,endpointPrivateAccess:true,publicAccessCidrs:($old + [$ip] | unique)}')
+            '{
+              endpointPublicAccess: true,
+              endpointPrivateAccess: true,
+              publicAccessCidrs: ($old + [$ip] | unique)
+            }')
 
           UPDATE_ID=$(aws eks update-cluster-config \
             --name "$EKS_CLUSTER_NAME" \
@@ -202,9 +208,11 @@ jobs:
             sleep 15
           done
 
-      # -----------------------------------
+          echo "EKS access updated successfully."
+
+      # -------------------------------------
       # CONNECT TO EKS
-      # -----------------------------------
+      # -------------------------------------
 
       - name: Configure kubectl
         run: |
@@ -214,25 +222,25 @@ jobs:
 
           kubectl get nodes
 
-      # -----------------------------------
-      # NAMESPACE
-      # -----------------------------------
+      # -------------------------------------
+      # APPLY NAMESPACE
+      # -------------------------------------
 
       - name: Apply Namespace
         run: |
           kubectl apply -f k8t/namespace.yaml
 
-      # -----------------------------------
-      # GP3 STORAGE CLASS
-      # -----------------------------------
+      # -------------------------------------
+      # APPLY GP3 STORAGE CLASS
+      # -------------------------------------
 
       - name: Apply StorageClass
         run: |
           kubectl apply -f k8t/gp3-storageclass.yaml
 
-      # -----------------------------------
+      # -------------------------------------
       # DATABASE SECRET
-      # -----------------------------------
+      # -------------------------------------
 
       - name: Create PostgreSQL Secret
         env:
@@ -243,9 +251,9 @@ jobs:
             --from-literal=DB_PASSWORD="$DB_PASSWORD" \
             --dry-run=client -o yaml | kubectl apply -f -
 
-      # -----------------------------------
-      # POSTGRESQL DEPLOYMENT
-      # -----------------------------------
+      # -------------------------------------
+      # DEPLOY POSTGRESQL
+      # -------------------------------------
 
       - name: Deploy PostgreSQL
         shell: bash
@@ -255,20 +263,22 @@ jobs:
           if ! kubectl rollout status statefulset/postgres \
             -n "$K8S_NAMESPACE" --timeout=300s; then
 
-            echo "PostgreSQL deployment failed"
+            echo "POSTGRESQL DEPLOYMENT FAILED"
 
             kubectl get pods -n "$K8S_NAMESPACE"
             kubectl get pvc -n "$K8S_NAMESPACE"
             kubectl describe pod postgres-0 -n "$K8S_NAMESPACE" || true
-            kubectl logs postgres-0 -n "$K8S_NAMESPACE" --all-containers --tail=100 || true
-            kubectl logs postgres-0 -n "$K8S_NAMESPACE" --previous --all-containers --tail=100 || true
+            kubectl logs postgres-0 -n "$K8S_NAMESPACE" \
+              --all-containers --tail=100 || true
+            kubectl logs postgres-0 -n "$K8S_NAMESPACE" \
+              --previous --all-containers --tail=100 || true
 
             exit 1
           fi
 
-      # -----------------------------------
-      # BACKEND DEPLOYMENT
-      # -----------------------------------
+      # -------------------------------------
+      # DEPLOY BACKEND
+      # -------------------------------------
 
       - name: Deploy Backend
         shell: bash
@@ -282,18 +292,19 @@ jobs:
           if ! kubectl rollout status deployment/backend \
             -n "$K8S_NAMESPACE" --timeout=300s; then
 
-            echo "Backend deployment failed"
+            echo "BACKEND DEPLOYMENT FAILED"
 
             kubectl get pods -n "$K8S_NAMESPACE"
             kubectl describe deployment backend -n "$K8S_NAMESPACE" || true
-            kubectl logs -l app=backend -n "$K8S_NAMESPACE" --all-containers --tail=100 || true
+            kubectl logs -l app=backend -n "$K8S_NAMESPACE" \
+              --all-containers --tail=100 || true
 
             exit 1
           fi
 
-      # -----------------------------------
-      # FRONTEND DEPLOYMENT
-      # -----------------------------------
+      # -------------------------------------
+      # DEPLOY FRONTEND
+      # -------------------------------------
 
       - name: Deploy Frontend
         shell: bash
@@ -307,32 +318,36 @@ jobs:
           if ! kubectl rollout status deployment/frontend \
             -n "$K8S_NAMESPACE" --timeout=300s; then
 
-            echo "Frontend deployment failed"
+            echo "FRONTEND DEPLOYMENT FAILED"
 
             kubectl get pods -n "$K8S_NAMESPACE"
             kubectl describe deployment frontend -n "$K8S_NAMESPACE" || true
-            kubectl logs -l app=frontend -n "$K8S_NAMESPACE" --all-containers --tail=100 || true
+            kubectl logs -l app=frontend -n "$K8S_NAMESPACE" \
+              --all-containers --tail=100 || true
 
             exit 1
           fi
 
-      # -----------------------------------
+      # -------------------------------------
       # SERVICES AND INGRESS
-      # -----------------------------------
+      # -------------------------------------
 
       - name: Apply Services and Ingress
         run: |
           kubectl apply -f k8t/services.yaml
           kubectl apply -f k8t/ingress.yaml
 
-      # -----------------------------------
-      # FINAL HEALTH CHECK
-      # -----------------------------------
+      # -------------------------------------
+      # VERIFY DEPLOYMENT
+      # -------------------------------------
 
-      - name: Verify Deployment
+      - name: Verify Kubernetes Resources
         run: |
           echo "========== PODS =========="
           kubectl get pods -n "$K8S_NAMESPACE"
+
+          echo "========== DEPLOYMENTS =========="
+          kubectl get deployments -n "$K8S_NAMESPACE"
 
           echo "========== SERVICES =========="
           kubectl get services -n "$K8S_NAMESPACE"
@@ -343,12 +358,9 @@ jobs:
           echo "========== PVC =========="
           kubectl get pvc -n "$K8S_NAMESPACE"
 
-          echo "========== DEPLOYMENTS =========="
-          kubectl get deployments -n "$K8S_NAMESPACE"
-
-      # -----------------------------------
-      # GENERAL FAILURE DIAGNOSTICS
-      # -----------------------------------
+      # -------------------------------------
+      # FAILURE DIAGNOSTICS
+      # -------------------------------------
 
       - name: Kubernetes Failure Diagnostics
         if: failure()
@@ -361,9 +373,9 @@ jobs:
             --sort-by=.metadata.creationTimestamp || true
           kubectl get pvc -n "$K8S_NAMESPACE" || true
 
-      # -----------------------------------
+      # -------------------------------------
       # RESTORE ORIGINAL EKS CIDRS
-      # -----------------------------------
+      # -------------------------------------
 
       - name: Restore Original EKS Access
         if: always() && env.ORIGINAL_CIDRS != ''
@@ -371,11 +383,15 @@ jobs:
         run: |
           set -e
 
-          echo "Restoring original EKS public access CIDRs..."
+          echo "Restoring original EKS access CIDRs..."
 
           RESTORE_CONFIG=$(jq -cn \
             --argjson old "$ORIGINAL_CIDRS" \
-            '{endpointPublicAccess:true,endpointPrivateAccess:true,publicAccessCidrs:$old}')
+            '{
+              endpointPublicAccess: true,
+              endpointPrivateAccess: true,
+              publicAccessCidrs: $old
+            }')
 
           UPDATE_ID=$(aws eks update-cluster-config \
             --name "$EKS_CLUSTER_NAME" \
@@ -405,4 +421,4 @@ jobs:
             sleep 15
           done
 
-          echo "Original EKS access restored successfully."
+          echo "Original EKS CIDRs restored successfully."
