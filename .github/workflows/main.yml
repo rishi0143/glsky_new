@@ -1,35 +1,153 @@
 
-  # 3. DEPLOY TO EKS
+name: Employee Management CI-CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: employee-management-cicd
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  EKS_CLUSTER: task-eks
+  ECR_REGISTRY: 479537130944.dkr.ecr.ap-south-1.amazonaws.com
+
+jobs:
+
+  # 1. Build Docker images and push to ECR
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    outputs:
+      image_tag: ${{ steps.image.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Generate image tag
+        id: image
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Backend Image
+        run: |
+          docker build \
+            -t $ECR_REGISTRY/task-backend:${{ steps.image.outputs.tag }} \
+            ./backend
+
+      - name: Build Frontend Image
+        run: |
+          docker build \
+            -t $ECR_REGISTRY/task-frontend:${{ steps.image.outputs.tag }} \
+            ./frontend
+
+      - name: Push Backend Image
+        run: |
+          docker push \
+            $ECR_REGISTRY/task-backend:${{ steps.image.outputs.tag }}
+
+      - name: Push Frontend Image
+        run: |
+          docker push \
+            $ECR_REGISTRY/task-frontend:${{ steps.image.outputs.tag }}
+
+  # 2. Terraform validation and plan
+  terraform:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        env:
+          TF_VAR_db_password: ${{ secrets.TF_VAR_db_password }}
+        run: |
+          if [ -z "$TF_VAR_db_password" ]; then
+            echo "Database password secret is missing"
+            exit 1
+          fi
+
+          terraform plan \
+            -input=false \
+            -lock-timeout=15m \
+            -no-color
+
+  # 3. Deploy application to EKS
   deploy:
-    runs-on: self-hosted
+    runs-on: [self-hosted, linux]
     needs:
       - build-and-push
       - terraform
 
     steps:
-      - name: Checkout Code
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Configure AWS Credentials
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Install kubectl
+      - name: Setup kubectl
         uses: azure/setup-kubectl@v4
         with:
           version: latest
 
-      - name: Update EKS Kubeconfig
+      - name: Update EKS kubeconfig
         run: |
           aws eks update-kubeconfig \
             --region $AWS_REGION \
             --name $EKS_CLUSTER
 
-      - name: Apply Namespace
+      - name: Verify Kubernetes access
+        run: kubectl get nodes
+
+      - name: Apply namespaces
         run: kubectl apply -f k8t/namespace.yaml
+
+      - name: Verify required database secrets
+        run: |
+          kubectl get secret employee-db-secret -n employee-management
+          kubectl get secret gisky-db-secret -n gisky
 
       - name: Apply StorageClass
         run: kubectl apply -f k8t/gp3-storageclass.yaml
@@ -40,7 +158,8 @@
       - name: Wait for PostgreSQL
         run: |
           kubectl rollout status statefulset/postgres \
-            -n employee-management --timeout=300s
+            -n employee-management \
+            --timeout=300s
 
       - name: Deploy Backend
         run: kubectl apply -f k8t/backend.yaml
@@ -78,7 +197,7 @@
 
       - name: Verify Deployment
         run: |
-          kubectl get pods -n gisky
           kubectl get pods -n employee-management
+          kubectl get pods -n gisky
           kubectl get services -n gisky
           kubectl get ingress -n gisky
