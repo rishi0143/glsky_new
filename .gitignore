@@ -12,3 +12,8 @@ dist/
 *.pem
 *.key
 kubeconfig
+
+tfplan
+new-tfplan
+*.tfplan
+*.plan
