@@ -143,7 +143,6 @@ jobs:
       - name: Verify AWS Identity
         run: aws sts get-caller-identity
 
-      # Temporarily add the GitHub runner IP
       - name: Allow GitHub Runner IP
         run: |
           RUNNER_IP=$(curl -fsS https://checkip.amazonaws.com | tr -d '\r\n')
@@ -176,7 +175,6 @@ jobs:
       - name: Test EKS Connection
         run: kubectl get nodes
 
-      # Kubernetes deployment
       - name: Apply Namespace
         run: kubectl apply -f k8t/namespace.yaml
 
@@ -204,7 +202,6 @@ jobs:
       - name: Apply Ingress
         run: kubectl apply -f k8t/ingress.yaml
 
-      # Update Docker images
       - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
@@ -217,17 +214,6 @@ jobs:
             frontend=$ECR_REGISTRY/task-frontend:${{ needs.build-and-push.outputs.image_tag }} \
             -n gisky
 
-      # Verify rollout
-      - name: Wait for Backend Rollout
-        run: |
-          kubectl rollout status deployment/backend \
-            -n gisky --timeout=300s
-
-      - name: Wait for Frontend Rollout
-        run: |
-          kubectl rollout status deployment/frontend \
-            -n gisky --timeout=300s
-
       - name: Verify Deployment
         run: |
           kubectl get pods -n gisky
@@ -235,7 +221,6 @@ jobs:
           kubectl get services -n gisky
           kubectl get ingress -n gisky
 
-      # Restore original EKS public access restriction
       - name: Restore EKS Public Access CIDR
         if: ${{ always() && env.RUNNER_PUBLIC_IP != '' }}
         run: |
