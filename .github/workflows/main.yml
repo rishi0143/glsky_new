@@ -1,4 +1,3 @@
-
 name: Employee Management Full Stack CI-CD
 
 on:
@@ -95,7 +94,6 @@ jobs:
           tags: |
             ${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-backend:latest
-
       # Frontend Build
       - name: Build and Push Frontend
         uses: docker/build-push-action@v6
@@ -105,65 +103,53 @@ jobs:
           tags: |
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:latest
-
       # EKS Connection
       - name: Update EKS Kubeconfig
         run: |
           aws eks update-kubeconfig \
             --region "$AWS_REGION" \
             --name "$EKS_CLUSTER_NAME"
-
       # Namespace
       - name: Create Namespace
         run: |
           kubectl apply -f k8t/namespace.yaml
-
       # PostgreSQL
       - name: Deploy PostgreSQL
         run: |
           kubectl apply -f k8t/postgres.yaml \
             -n "$K8S_NAMESPACE"
-
       # Application Deployment
       - name: Deploy Backend and Frontend
         run: |
           kubectl apply -f k8t/backend.yaml \
             -n "$K8S_NAMESPACE"
-
           kubectl apply -f k8t/frontend.yaml \
             -n "$K8S_NAMESPACE"
-
           kubectl apply -f k8t/services.yaml \
             -n "$K8S_NAMESPACE"
-
           kubectl apply -f k8t/ingress.yaml \
             -n "$K8S_NAMESPACE"
-
       # Backend Image Update
       - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
             backend=${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }} \
             -n "$K8S_NAMESPACE"
-
       # Frontend Image Update
       - name: Update Frontend Image
         run: |
           kubectl set image deployment/frontend \
             frontend=${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }} \
             -n "$K8S_NAMESPACE"
-
       # Rolling Update Verification
       - name: Verify Backend Deployment
         run: |
           kubectl rollout status deployment/backend \
             -n "$K8S_NAMESPACE" --timeout=300s
-
       - name: Verify Frontend Deployment
         run: |
           kubectl rollout status deployment/frontend \
             -n "$K8S_NAMESPACE" --timeout=300s
-
       # Health Check
       - name: Application Health Check
         run: |
