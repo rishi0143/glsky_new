@@ -7,11 +7,13 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: employee-management-terraform
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   EKS_CLUSTER: task-eks
-  ECR_BACKEND: task-backend
-  ECR_FRONTEND: task-frontend
 
 jobs:
 
@@ -41,27 +43,27 @@ jobs:
         id: image
         run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Backend Image
+      - name: Build Backend
         run: |
           docker build \
-            -t ${{ steps.ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }} \
+            -t ${{ steps.ecr.outputs.registry }}/task-backend:${{ steps.image.outputs.tag }} \
             ./backend
 
-      - name: Build Frontend Image
+      - name: Build Frontend
         run: |
           docker build \
-            -t ${{ steps.ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }} \
+            -t ${{ steps.ecr.outputs.registry }}/task-frontend:${{ steps.image.outputs.tag }} \
             ./frontend
 
-      - name: Push Backend Image
+      - name: Push Backend
         run: |
           docker push \
-            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }}
+            ${{ steps.ecr.outputs.registry }}/task-backend:${{ steps.image.outputs.tag }}
 
-      - name: Push Frontend Image
+      - name: Push Frontend
         run: |
           docker push \
-            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }}
+            ${{ steps.ecr.outputs.registry }}/task-frontend:${{ steps.image.outputs.tag }}
 
   terraform:
     name: Terraform Validate and Plan
@@ -97,11 +99,14 @@ jobs:
           TF_VAR_db_password: ${{ secrets.TF_VAR_db_password }}
         run: |
           if [ -z "$TF_VAR_db_password" ]; then
-            echo "ERROR: TF_VAR_db_password GitHub secret is missing"
+            echo "ERROR: TF_VAR_db_password secret is missing"
             exit 1
           fi
 
-          terraform plan -input=false -lock-timeout=5m -out=tfplan
+          terraform plan \
+            -input=false \
+            -lock-timeout=10m \
+            -out=tfplan
 
   deploy:
     name: Deploy to AWS EKS
@@ -127,7 +132,7 @@ jobs:
             --region $AWS_REGION \
             --name $EKS_CLUSTER
 
-      - name: Apply Kubernetes Namespaces
+      - name: Apply Namespace
         run: kubectl apply -f k8t/namespace.yaml
 
       - name: Apply StorageClass
@@ -160,12 +165,12 @@ jobs:
             frontend=479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-frontend:${{ needs.build-and-push.outputs.image_tag }} \
             -n gisky
 
-      - name: Backend Rolling Update
+      - name: Wait for Backend Rollout
         run: |
           kubectl rollout status deployment/backend \
             -n gisky --timeout=300s
 
-      - name: Frontend Rolling Update
+      - name: Wait for Frontend Rollout
         run: |
           kubectl rollout status deployment/frontend \
             -n gisky --timeout=300s
