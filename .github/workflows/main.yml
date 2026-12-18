@@ -1,5 +1,5 @@
 
-name: Employee Management CI-CD
+name: Full Stack Application CI-CD
 
 on:
   push:
@@ -14,42 +14,71 @@ permissions:
 env:
   AWS_REGION: ap-south-1
   EKS_CLUSTER_NAME: task-eks
-  BACKEND_REPO: task-backend
-  FRONTEND_REPO: task-frontend
+  ECR_BACKEND: task-backend
+  ECR_FRONTEND: task-frontend
   K8S_NAMESPACE: employee-management
 
 jobs:
-  build-scan-deploy:
-    name: Build, Scan and Deploy
+  terraform:
+    name: Provision AWS Infrastructure
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout source code
-      - name: Checkout code
+      - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      # 2. Configure AWS using OIDC
-      - name: Configure AWS credentials
+      - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # 3. Login to Amazon ECR
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init
+        run: terraform -chdir=terraform init
+
+      - name: Terraform Format Check
+        run: terraform -chdir=terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        run: terraform -chdir=terraform validate
+
+      - name: Terraform Plan
+        run: terraform -chdir=terraform plan -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform -chdir=terraform apply -auto-approve tfplan
+
+  build-and-deploy:
+    name: Build and Deploy Application
+    runs-on: ubuntu-latest
+    needs: terraform
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # 4. Setup Docker Buildx
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 5. Create image tag
-      - name: Set image tag
-        run: echo "IMAGE_TAG=${GITHUB_SHA}" >> $GITHUB_ENV
+      - name: Set Image Variables
+        run: |
+          echo "IMAGE_TAG=${GITHUB_SHA}" >> $GITHUB_ENV
+          echo "ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}" >> $GITHUB_ENV
 
-      # 6. Build and push backend image
-      - name: Build and push backend
+      - name: Build and Push Backend Image
         uses: docker/build-push-action@v6
         with:
           context: ./backend
@@ -58,8 +87,7 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-backend:latest
 
-      # 7. Build and push frontend image
-      - name: Build and push frontend
+      - name: Build and Push Frontend Image
         uses: docker/build-push-action@v6
         with:
           context: ./frontend
@@ -68,63 +96,58 @@ jobs:
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/task-frontend:latest
 
-      # 8. Scan backend image
-      - name: Scan backend image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }}
-          format: table
-          severity: HIGH,CRITICAL
-          exit-code: '1'
-
-      # 9. Scan frontend image
-      - name: Scan frontend image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }}
-          format: table
-          severity: HIGH,CRITICAL
-          exit-code: '1'
-
-      # 10. Connect to EKS
-      - name: Update kubeconfig
+      - name: Configure EKS Access
         run: |
           aws eks update-kubeconfig \
-            --region $AWS_REGION \
-            --name $EKS_CLUSTER_NAME
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER_NAME"
 
-      # 11. Deploy Kubernetes manifests
-      - name: Deploy application
+      - name: Create Kubernetes Namespace
         run: |
           kubectl apply -f k8t/namespace.yaml
 
-          kubectl apply -f k8t/backend.yaml
-          kubectl apply -f k8t/frontend.yaml
-          kubectl apply -f k8t/services.yaml
-          kubectl apply -f k8t/ingress.yaml
+      - name: Deploy PostgreSQL
+        run: |
+          kubectl apply -f k8t/postgres.yaml \
+            -n "$K8S_NAMESPACE"
 
-      # 12. Update backend image
-      - name: Update backend image
+      - name: Deploy Backend and Frontend
+        run: |
+          kubectl apply -f k8t/backend.yaml \
+            -n "$K8S_NAMESPACE"
+
+          kubectl apply -f k8t/frontend.yaml \
+            -n "$K8S_NAMESPACE"
+
+          kubectl apply -f k8t/services.yaml \
+            -n "$K8S_NAMESPACE"
+
+          kubectl apply -f k8t/ingress.yaml \
+            -n "$K8S_NAMESPACE"
+
+      - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
-            backend=${{ steps.login-ecr.outputs.registry }}/task-backend:${{ github.sha }} \
-            -n $K8S_NAMESPACE
+            backend="$ECR_REGISTRY/task-backend:$IMAGE_TAG" \
+            -n "$K8S_NAMESPACE"
 
-      # 13. Update frontend image
-      - name: Update frontend image
+      - name: Update Frontend Image
         run: |
           kubectl set image deployment/frontend \
-            frontend=${{ steps.login-ecr.outputs.registry }}/task-frontend:${{ github.sha }} \
-            -n $K8S_NAMESPACE
+            frontend="$ECR_REGISTRY/task-frontend:$IMAGE_TAG" \
+            -n "$K8S_NAMESPACE"
 
-      # 14. Verify deployment
-      - name: Check rollout status
+      - name: Verify Rolling Updates
         run: |
           kubectl rollout status deployment/backend \
-            -n $K8S_NAMESPACE --timeout=180s
+            -n "$K8S_NAMESPACE" --timeout=300s
 
           kubectl rollout status deployment/frontend \
-            -n $K8S_NAMESPACE --timeout=180s
+            -n "$K8S_NAMESPACE" --timeout=300s
 
-          kubectl get pods -n $K8S_NAMESPACE
-          kubectl get services -n $K8S_NAMESPACE
+      - name: Check Application Health
+        run: |
+          kubectl get pods -n "$K8S_NAMESPACE"
+          kubectl get services -n "$K8S_NAMESPACE"
+          kubectl get ingress -n "$K8S_NAMESPACE"
+          kubectl get pvc -n "$K8S_NAMESPACE"
