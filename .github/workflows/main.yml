@@ -5,14 +5,7 @@ on:
   push:
     branches:
       - main
-
   workflow_dispatch:
-    inputs:
-      apply_terraform:
-        description: "Apply Terraform infrastructure changes?"
-        required: true
-        type: boolean
-        default: false
 
 env:
   AWS_REGION: ap-south-1
@@ -26,8 +19,11 @@ jobs:
     name: Build and Push Docker Images
     runs-on: ubuntu-latest
 
+    outputs:
+      image_tag: ${{ steps.image.outputs.tag }}
+
     steps:
-      - name: Checkout Source Code
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -67,13 +63,8 @@ jobs:
           docker push \
             ${{ steps.ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }}
 
-      - name: Export Image Information
-        run: |
-          echo "ECR_REGISTRY=${{ steps.ecr.outputs.registry }}" >> "$GITHUB_ENV"
-          echo "IMAGE_TAG=${{ steps.image.outputs.tag }}" >> "$GITHUB_ENV"
-
   terraform:
-    name: Terraform Infrastructure
+    name: Terraform Validate and Plan
     runs-on: ubuntu-latest
     needs: build-and-push
 
@@ -82,7 +73,7 @@ jobs:
         working-directory: terraform
 
     steps:
-      - name: Checkout Source Code
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -96,27 +87,31 @@ jobs:
         uses: hashicorp/setup-terraform@v3
 
       - name: Terraform Init
-        run: terraform init
+        run: terraform init -input=false
 
       - name: Terraform Validate
         run: terraform validate
 
       - name: Terraform Plan
-        run: terraform plan -out=tfplan
+        env:
+          TF_VAR_db_password: ${{ secrets.TF_VAR_db_password }}
+        run: |
+          if [ -z "$TF_VAR_db_password" ]; then
+            echo "ERROR: TF_VAR_db_password GitHub secret is missing"
+            exit 1
+          fi
 
-      - name: Terraform Apply
-        if: github.event_name == 'workflow_dispatch' && inputs.apply_terraform == true
-        run: terraform apply -auto-approve tfplan
+          terraform plan -input=false -lock-timeout=5m -out=tfplan
 
   deploy:
-    name: Deploy Application to EKS
+    name: Deploy to AWS EKS
     runs-on: ubuntu-latest
     needs:
       - build-and-push
       - terraform
 
     steps:
-      - name: Checkout Source Code
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -126,17 +121,13 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Login to Amazon ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
       - name: Update EKS Kubeconfig
         run: |
           aws eks update-kubeconfig \
             --region $AWS_REGION \
             --name $EKS_CLUSTER
 
-      - name: Apply Kubernetes Namespace
+      - name: Apply Kubernetes Namespaces
         run: kubectl apply -f k8t/namespace.yaml
 
       - name: Apply StorageClass
@@ -151,7 +142,7 @@ jobs:
       - name: Deploy Frontend
         run: kubectl apply -f k8t/frontend.yaml
 
-      - name: Apply Kubernetes Services
+      - name: Apply Services
         run: kubectl apply -f k8t/services.yaml
 
       - name: Apply Ingress
@@ -160,22 +151,26 @@ jobs:
       - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
-            backend=${{ steps.ecr.outputs.registry }}/task-backend:${{ needs.build-and-push.outputs.tag }} \
+            backend=479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-backend:${{ needs.build-and-push.outputs.image_tag }} \
             -n gisky
 
       - name: Update Frontend Image
         run: |
           kubectl set image deployment/frontend \
-            frontend=${{ steps.ecr.outputs.registry }}/task-frontend:${{ needs.build-and-push.outputs.tag }} \
+            frontend=479537130944.dkr.ecr.ap-south-1.amazonaws.com/task-frontend:${{ needs.build-and-push.outputs.image_tag }} \
             -n gisky
 
-      - name: Backend Rolling Update Status
-        run: kubectl rollout status deployment/backend -n gisky --timeout=300s
+      - name: Backend Rolling Update
+        run: |
+          kubectl rollout status deployment/backend \
+            -n gisky --timeout=300s
 
-      - name: Frontend Rolling Update Status
-        run: kubectl rollout status deployment/frontend -n gisky --timeout=300s
+      - name: Frontend Rolling Update
+        run: |
+          kubectl rollout status deployment/frontend \
+            -n gisky --timeout=300s
 
-      - name: Verify Kubernetes Pods
+      - name: Verify Deployment
         run: |
           kubectl get pods -n gisky
           kubectl get pods -n employee-management
