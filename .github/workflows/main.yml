@@ -1,17 +1,24 @@
 
-name: Employee Management CI/CD
+name: Employee Management CI-CD
 
 on:
   push:
     branches:
       - main
+
   workflow_dispatch:
+    inputs:
+      apply_terraform:
+        description: "Apply Terraform infrastructure changes?"
+        required: true
+        type: boolean
+        default: false
 
 env:
   AWS_REGION: ap-south-1
+  EKS_CLUSTER: task-eks
   ECR_BACKEND: task-backend
   ECR_FRONTEND: task-frontend
-  EKS_CLUSTER: task-eks
 
 jobs:
 
@@ -20,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Code
+      - name: Checkout Source Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -31,35 +38,42 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
-        id: login-ecr
+        id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Set Image Tag
+      - name: Generate Image Tag
         id: image
-        run: echo "tag=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
       - name: Build Backend Image
         run: |
           docker build \
-            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }} \
+            -t ${{ steps.ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }} \
             ./backend
 
       - name: Build Frontend Image
         run: |
           docker build \
-            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }} \
+            -t ${{ steps.ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }} \
             ./frontend
 
       - name: Push Backend Image
         run: |
-          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }}
+          docker push \
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }}
 
       - name: Push Frontend Image
         run: |
-          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }}
+          docker push \
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }}
+
+      - name: Export Image Information
+        run: |
+          echo "ECR_REGISTRY=${{ steps.ecr.outputs.registry }}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${{ steps.image.outputs.tag }}" >> "$GITHUB_ENV"
 
   terraform:
-    name: Provision AWS Infrastructure
+    name: Terraform Infrastructure
     runs-on: ubuntu-latest
     needs: build-and-push
 
@@ -68,7 +82,7 @@ jobs:
         working-directory: terraform
 
     steps:
-      - name: Checkout Code
+      - name: Checkout Source Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -88,18 +102,21 @@ jobs:
         run: terraform validate
 
       - name: Terraform Plan
-        run: terraform plan
+        run: terraform plan -out=tfplan
 
       - name: Terraform Apply
-        run: terraform apply -auto-approve
+        if: github.event_name == 'workflow_dispatch' && inputs.apply_terraform == true
+        run: terraform apply -auto-approve tfplan
 
   deploy:
-    name: Deploy to Amazon EKS
+    name: Deploy Application to EKS
     runs-on: ubuntu-latest
-    needs: [build-and-push, terraform]
+    needs:
+      - build-and-push
+      - terraform
 
     steps:
-      - name: Checkout Code
+      - name: Checkout Source Code
         uses: actions/checkout@v4
 
       - name: Configure AWS Credentials
@@ -109,44 +126,57 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Update Kubeconfig
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Update EKS Kubeconfig
         run: |
           aws eks update-kubeconfig \
             --region $AWS_REGION \
             --name $EKS_CLUSTER
 
-      - name: Deploy PostgreSQL and Application
-        run: |
-          kubectl apply -f k8t/namespace.yaml
-          kubectl apply -f k8t/gp3-storageclass.yaml
-          kubectl apply -f k8t/postgres.yaml
-          kubectl apply -f k8t/backend.yaml
-          kubectl apply -f k8t/frontend.yaml
-          kubectl apply -f k8t/services.yaml
-          kubectl apply -f k8t/ingress.yaml
+      - name: Apply Kubernetes Namespace
+        run: kubectl apply -f k8t/namespace.yaml
+
+      - name: Apply StorageClass
+        run: kubectl apply -f k8t/gp3-storageclass.yaml
+
+      - name: Deploy PostgreSQL
+        run: kubectl apply -f k8t/postgres.yaml
+
+      - name: Deploy Backend
+        run: kubectl apply -f k8t/backend.yaml
+
+      - name: Deploy Frontend
+        run: kubectl apply -f k8t/frontend.yaml
+
+      - name: Apply Kubernetes Services
+        run: kubectl apply -f k8t/services.yaml
+
+      - name: Apply Ingress
+        run: kubectl apply -f k8t/ingress.yaml
 
       - name: Update Backend Image
         run: |
           kubectl set image deployment/backend \
-            backend=${{ steps.image.outputs.registry }}/${{ env.ECR_BACKEND }}:${{ steps.image.outputs.tag }} \
+            backend=${{ steps.ecr.outputs.registry }}/task-backend:${{ needs.build-and-push.outputs.tag }} \
             -n gisky
 
       - name: Update Frontend Image
         run: |
           kubectl set image deployment/frontend \
-            frontend=${{ steps.image.outputs.registry }}/${{ env.ECR_FRONTEND }}:${{ steps.image.outputs.tag }} \
+            frontend=${{ steps.ecr.outputs.registry }}/task-frontend:${{ needs.build-and-push.outputs.tag }} \
             -n gisky
 
-      - name: Wait for Backend Rollout
-        run: |
-          kubectl rollout status deployment/backend -n gisky --timeout=300s
+      - name: Backend Rolling Update Status
+        run: kubectl rollout status deployment/backend -n gisky --timeout=300s
 
-      - name: Wait for Frontend Rollout
-        run: |
-          kubectl rollout status deployment/frontend -n gisky --timeout=300s
+      - name: Frontend Rolling Update Status
+        run: kubectl rollout status deployment/frontend -n gisky --timeout=300s
 
-      - name: Verify Deployment
+      - name: Verify Kubernetes Pods
         run: |
           kubectl get pods -n gisky
+          kubectl get pods -n employee-management
           kubectl get services -n gisky
-          kubectl get ingress -n gisky
